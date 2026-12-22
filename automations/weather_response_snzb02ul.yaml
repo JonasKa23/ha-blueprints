@@ -7,7 +7,6 @@ blueprint:
     device: ZHA answers the device's get_current_weather request, Zigbee2MQTT
     updates the device's weather select so its converter answers the request.
   domain: automation
-
   homeassistant:
     min_version: 2024.10.0
 

@@ -7,7 +7,6 @@ blueprint:
     when a source changes or Home Assistant starts. Temperature values in Celsius,
     Fahrenheit, or Kelvin are automatically converted to Celsius.
   domain: automation
-
   homeassistant:
     min_version: 2024.10.0
 
