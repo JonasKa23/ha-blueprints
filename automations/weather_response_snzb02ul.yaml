@@ -1,0 +1,146 @@
+blueprint:
+  name: "Weather Response → SNZB-02UL (ZHA / Zigbee2MQTT)"
+  author: Sonoff
+  description: >
+    Keeps an SNZB-02UL's weather display in sync with a Home Assistant weather
+    entity. The connection type is detected automatically from the selected
+    device: ZHA answers the device's get_current_weather request, Zigbee2MQTT
+    updates the device's weather select so its converter answers the request.
+  domain: automation
+
+  homeassistant:
+    min_version: 2024.10.0
+
+  input:
+    target_device:
+      name: SNZB-02UL target device
+      description: Select the ZHA or Zigbee2MQTT SNZB-02UL that receives weather responses.
+      selector:
+        device:
+          filter:
+            - integration: zha
+              manufacturer: SONOFF
+              model: SNZB-02UL
+            - integration: mqtt
+              manufacturer: SONOFF
+              model: E-ink screen temperature and humidity sensor
+              model_id: SNZB-02UL
+
+    weather_entity:
+      name: Weather entity
+      description: Select the weather.* entity to use as the current weather source.
+      selector:
+        entity:
+          filter:
+            - domain: weather
+
+variables:
+  target_device: !input target_device
+  weather_entity: !input weather_entity
+  target_integration: >
+    {% set ns = namespace(value='') %}
+    {% for identifier in (device_attr(target_device, 'identifiers') or []) %}
+      {% if identifier[0] == 'zha' %}
+        {% set ns.value = 'zha' %}
+      {% elif identifier[0] == 'mqtt' %}
+        {% set ns.value = 'mqtt' %}
+      {% endif %}
+    {% endfor %}
+    {{ ns.value }}
+  target_ieee: >
+    {%- for identifier in (device_attr(target_device, 'identifiers') or []) -%}
+      {%- if identifier[0] == 'zha' -%}
+        {{ identifier[1] }}
+      {%- endif -%}
+    {%- endfor %}
+  # The Zigbee2MQTT converter exposes weather as a select enum
+  # (sunny/partly_cloudy/overcast/rain/snow/windy); look it up by suffix.
+  z2m_weather_select: >
+    {{ (device_entities(target_device) or [])
+       | select('match', '^select\..*_weather$')
+       | list
+       | first
+       | default('', true) }}
+
+triggers:
+  - trigger: event
+    id: zha_weather_request
+    event_type: zha_event
+    event_data:
+      command: "get_current_weather"
+  - trigger: state
+    id: weather_changed
+    entity_id: !input weather_entity
+
+conditions:
+  - condition: template
+    value_template: >
+      {{ (target_integration | trim == 'zha'
+          and trigger.id == 'zha_weather_request'
+          and (trigger.event.data.device_ieee | default('') | string | trim) == (target_ieee | trim))
+         or (target_integration | trim == 'z2m'
+             and trigger.id == 'weather_changed'
+             and z2m_weather_select | trim != '') }}
+
+actions:
+  - variables:
+      weather_state: "{{ states(weather_entity) }}"
+  - if:
+      condition: template
+      value_template: >
+        {{ weather_state in ['unknown', 'unavailable', 'exceptional'] }}
+    then:
+      - stop: "Weather state cannot be mapped, no response sent"
+  - variables:
+      weather_value: >
+        {%- set state = weather_state | string -%}
+        {%- if state in ['sunny', 'clear-night'] -%}
+          0
+        {%- elif state == 'partlycloudy' -%}
+          1
+        {%- elif state in ['cloudy', 'fog'] -%}
+          2
+        {%- elif state in ['rainy', 'pouring', 'lightning', 'lightning-rainy', 'hail', 'snowy-rainy'] -%}
+          3
+        {%- elif state == 'snowy' -%}
+          4
+        {%- elif state in ['windy', 'windy-variant'] -%}
+          5
+        {%- else -%}
+          -1
+        {%- endif -%}
+  - if:
+      condition: template
+      value_template: "{{ weather_value | int < 0 }}"
+    then:
+      - stop: "Weather state cannot be mapped, no response sent"
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ target_integration | trim == 'zha' }}"
+        sequence:
+          - action: zha.issue_zigbee_cluster_command
+            data:
+              ieee: "{{ target_ieee | trim }}"
+              endpoint_id: 1
+              cluster_id: 0xFC11
+              cluster_type: in
+              command: 0x14
+              command_type: server
+              manufacturer: -1
+              params:
+                device_type: 0
+                length: 1
+                weather: "{{ weather_value | int }}"
+      - conditions:
+          - condition: template
+            value_template: "{{ target_integration | trim == 'z2m' }}"
+        sequence:
+          - action: select.select_option
+            target:
+              entity_id: "{{ z2m_weather_select | trim }}"
+            data:
+              option: "{{ ['sunny', 'partly_cloudy', 'overcast', 'rain', 'snow', 'windy'][weather_value | int] }}"
+
+mode: queued
+max_exceeded: silent
